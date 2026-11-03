@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import GrainLayer from '../components/GrainLayer.jsx';
+import { BINANCE_WS_HOSTS, BINANCE_WS_OPEN_TIMEOUT_MS } from '../utils/binanceHosts.js';
 import './AuthPage.css';
 
 const API_BASE = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '');
@@ -127,7 +128,7 @@ function LiveChart() {
 
     let prices = [], timestamps = [], livePrice = 0, displayPrice = 0;
     let allHigh = -Infinity, allLow = Infinity, openPrice = 0;
-    let animRaf = null, wsDelay = 1500, ws = null, prevPrice = 0;
+    let animRaf = null, wsDelay = 1500, ws = null, prevPrice = 0, hostIdx = 0;
 
     /**
      * Builds the window out of one known price, for when the klines request cannot be
@@ -291,8 +292,13 @@ function LiveChart() {
 
     function connect() {
       setWs('connecting');
-      try { ws = new WebSocket('wss://stream.binance.com:9443/ws/btcusdt@aggTrade/btcusdt@miniTicker'); } catch (_) { schedRecon(); return; }
-      ws.onopen  = () => { wsDelay = 1500; setWs('live'); };
+      try { ws = new WebSocket(`${BINANCE_WS_HOSTS[hostIdx]}/ws/btcusdt@aggTrade/btcusdt@miniTicker`); } catch (_) { schedRecon(); return; }
+      const sock = ws;
+      let opened = false;
+      // A sinkholed host never answers, so onclose would not fire for minutes. Give
+      // up on it here and schedRecon moves on to the next host.
+      const openTimer = setTimeout(() => { if (!opened && sock.readyState === WebSocket.CONNECTING) sock.close(); }, BINANCE_WS_OPEN_TIMEOUT_MS);
+      ws.onopen  = () => { opened = true; clearTimeout(openTimer); wsDelay = 1500; setWs('live'); };
       ws.onmessage = ({ data }) => {
         try {
           const msg = JSON.parse(data);
@@ -311,7 +317,12 @@ function LiveChart() {
         } catch (_) {}
       };
       ws.onerror = () => setWs('error');
-      ws.onclose = () => { setWs('error'); schedRecon(); };
+      ws.onclose = () => {
+        clearTimeout(openTimer);
+        // Only a host that never opened is rotated out; one that dropped after working is kept.
+        if (!opened) hostIdx = (hostIdx + 1) % BINANCE_WS_HOSTS.length;
+        setWs('error'); schedRecon();
+      };
     }
     function schedRecon() { setTimeout(() => { wsDelay = Math.min(wsDelay * 1.5, 30000); connect(); }, wsDelay); }
 

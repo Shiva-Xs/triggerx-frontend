@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { useNavigate, Link, Navigate } from 'react-router-dom';
 import { QRCodeSVG } from 'qrcode.react';
 import GrainLayer from '../components/GrainLayer.jsx';
+import { BINANCE_WS_HOSTS, BINANCE_WS_OPEN_TIMEOUT_MS } from '../utils/binanceHosts.js';
 import './DashboardPage.css';
 
 function Toast({ message, onDismiss }) {
@@ -30,6 +31,9 @@ const _bus = {
   reconnectTimer: null,
   attempts: 0,
   lastMsgAt: 0,
+  // Index into BINANCE_WS_HOSTS. Moves on only when an attempt never opened, so a
+  // host that works is kept across reconnects.
+  hostIdx: 0,
 };
 
 /** A stream this quiet is dead: miniTicker pushes about once a second. */
@@ -77,19 +81,34 @@ function _busConnect() {
   if (_bus.ws) { try { _bus.ws.close(); } catch (_) {} _bus.ws = null; }
   if (_bus.symbols.size === 0) return;
   const streams = [..._bus.symbols].map(s => `${s.toLowerCase()}@miniTicker`).join('/');
-  const ws = new WebSocket(`wss://stream.binance.com:9443/stream?streams=${streams}`);
+  const ws = new WebSocket(`${BINANCE_WS_HOSTS[_bus.hostIdx]}/stream?streams=${streams}`);
   _bus.ws = ws;
   // Counts as fresh from the attempt, not the first message, so a socket still
   // opening is not judged stale by _busWake and torn down mid-handshake.
   _bus.lastMsgAt = Date.now();
+  let opened = false;
+  // A sinkholed host never refuses the connection, it just never answers, so
+  // onclose would not fire for minutes. Close it here and the retry below moves
+  // on to the next host.
+  const openTimer = setTimeout(() => {
+    if (!opened && ws.readyState === WebSocket.CONNECTING) ws.close();
+  }, BINANCE_WS_OPEN_TIMEOUT_MS);
   ws.onerror = () => {};
-  ws.onopen = () => { if (_bus.ws === ws) _bus.attempts = 0; };
+  ws.onopen = () => {
+    opened = true;
+    clearTimeout(openTimer);
+    if (_bus.ws === ws) _bus.attempts = 0;
+  };
   ws.onclose = () => {
+    clearTimeout(openTimer);
     // A socket _busConnect itself replaced: _bus.ws already points at the new
     // one, and scheduling a retry here would fight it.
     if (_bus.ws !== ws) return;
     _bus.ws = null;
     if (_bus.symbols.size === 0) return;
+    // A host that opened and later dropped (Binance's 24h cut, a slept laptop) is
+    // kept; only one that never opened is rotated out.
+    if (!opened) _bus.hostIdx = (_bus.hostIdx + 1) % BINANCE_WS_HOSTS.length;
     clearTimeout(_bus.reconnectTimer);
     _bus.reconnectTimer = setTimeout(_busConnect, _busReconnectDelay());
     _bus.attempts += 1;
