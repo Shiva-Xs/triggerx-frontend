@@ -93,9 +93,13 @@ function OtpBoxes({ onComplete, disabled, verified, shakeId, submitRef }) {
   );
 }
 
-/** One point per minute over the last hour. The axis labels and the "1H" period badge both assume this. */
-const WINDOW_POINTS = 60;
-const BUCKET_MS = 60000;
+/**
+ * One point per hour over the last 15 days: 360 hourly closes, the last one being the
+ * hour in progress, which live ticks keep moving. The date labels on the x axis and
+ * the "1H · 15D" period badge both assume this.
+ */
+const WINDOW_POINTS = 360;
+const BUCKET_MS = 3600000;
 const bucketOf = ms => Math.floor(ms / BUCKET_MS) * BUCKET_MS;
 
 /** Rounds a raw axis step up to 1, 2, 2.5 or 5 times a power of ten, so the y labels are round prices. */
@@ -179,13 +183,13 @@ function LiveChart() {
     }
 
     /**
-     * Advances the window one minute at a time, so it keeps meaning "the last hour"
-     * however long the tab stays open. Ticks inside the current minute update its point;
-     * the first tick of a new minute appends one and drops the oldest. Both arrays always
+     * Advances the window one hour at a time, so it keeps meaning "the last 15 days"
+     * however long the tab stays open. Ticks inside the current hour update its point;
+     * the first tick of a new hour appends one and drops the oldest. Both arrays always
      * change length together.
      *
      * Ticks that arrive while the history is still loading only move the price label.
-     * Drawing them would put a made-up flat hour on screen and then swap it for the real
+     * Drawing them would put a made-up flat window on screen and then swap it for the real
      * one a moment later.
      */
     function pushPrice(price) {
@@ -208,7 +212,7 @@ function LiveChart() {
         const ctl = new AbortController();
         const timer = setTimeout(() => ctl.abort(), BINANCE_REST_TIMEOUT_MS);
         try {
-          const res = await fetch(`${host}/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=${WINDOW_POINTS}`, { signal: ctl.signal });
+          const res = await fetch(`${host}/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=${WINDOW_POINTS}`, { signal: ctl.signal });
           if (!res.ok) throw 0;
           const data = await res.json();
           if (!Array.isArray(data) || data.length < 2) throw 0;
@@ -249,7 +253,7 @@ function LiveChart() {
 
     function wantedDomain() {
       let lo = Math.min(...prices), hi = Math.max(...prices);
-      // A floor on the range, so a quiet hour is not magnified into a dramatic one.
+      // A floor on the range, so a quiet stretch is not magnified into a dramatic one.
       const minRange = hi * 0.0005;
       if (hi - lo < minRange) { const mid = (hi + lo) / 2; lo = mid - minRange / 2; hi = mid + minRange / 2; }
       const pad = (hi - lo) * 0.07;
@@ -298,7 +302,7 @@ function LiveChart() {
       }
     }
 
-    /** One timestamp per point, so an index means the same thing on both axes. Rebuilt once a minute at most. */
+    /** One timestamp per point, so an index means the same thing on both axes. Rebuilt once an hour at most. */
     function buildXLabels() {
       const xe = $('x-labels');
       xe.replaceChildren();
@@ -309,7 +313,7 @@ function LiveChart() {
         const d = new Date(timestamps[idx]);
         xe.appendChild(mk('line', { x1: x, y1: cy1().toFixed(1), x2: x, y2: (cy1() + 5).toFixed(1), stroke: 'rgba(255,255,255,0.1)', 'stroke-width': '1' }));
         const tl = mk('text', { x, y: (cy1() + 18).toFixed(1), fill: isNow ? 'rgba(0,229,160,0.55)' : 'rgba(255,255,255,0.18)', 'font-family': 'Geist Mono, monospace', 'font-size': '9', 'text-anchor': 'middle', 'letter-spacing': '0.07em' });
-        tl.textContent = isNow ? 'NOW' : String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+        tl.textContent = isNow ? 'NOW' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }).toUpperCase();
         xe.appendChild(tl);
       });
     }
@@ -458,7 +462,7 @@ function LiveChart() {
           <clipPath id="as-chart-clip"><rect data-auth="clip-rect" /></clipPath>
         </defs>
         <g data-auth="grid-lines" /><g data-auth="y-labels" /><g data-auth="x-labels" />
-        <text data-auth="placeholder" className="as-chart-placeholder" textAnchor="middle">Loading the last hour</text>
+        <text data-auth="placeholder" className="as-chart-placeholder" textAnchor="middle">Loading the last 15 days</text>
         <g className="as-chart-plot" clipPath="url(#as-chart-clip)">
           <path data-auth="s-fill" fill="url(#as-sfill)" />
           <path data-auth="s-line" fill="none" stroke="url(#as-sline)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -496,7 +500,7 @@ function LiveChart() {
           ))}
           <div className="as-cib-stat">
             <span className="as-r-stat-label">Period</span>
-            <span className="as-r-stat-val" style={{color:'rgba(79,91,213,0.7)'}}>1H · Live</span>
+            <span className="as-r-stat-val" style={{color:'rgba(79,91,213,0.7)'}}>1H · 15D</span>
           </div>
         </div>
       </div>
