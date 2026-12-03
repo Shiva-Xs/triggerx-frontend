@@ -19,3 +19,20 @@ export const BINANCE_WS_HOSTS = [
  * host gets a turn. A sinkholed connect has no error to wait for.
  */
 export const BINANCE_WS_OPEN_TIMEOUT_MS = 4000;
+
+/**
+ * The same split for the REST API (the auth page's chart history). The mirror
+ * serves the public market-data endpoints, klines included, with open CORS;
+ * api.binance.com hangs on the same networks that sinkhole the stream host.
+ */
+export const BINANCE_REST_HOSTS = [
+  'https://data-api.binance.vision',
+  'https://api.binance.com',
+];
+
+/**
+ * How long one klines request may take before the next host is tried. Longer than
+ * the socket timeout: this one carries a real response, which on a slow phone
+ * connection can take a few seconds, and only a sinkholed host should be cut off.
+ */
+export const BINANCE_REST_TIMEOUT_MS = 6000;

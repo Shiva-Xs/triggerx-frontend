@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import GrainLayer from '../components/GrainLayer.jsx';
-import { BINANCE_WS_HOSTS, BINANCE_WS_OPEN_TIMEOUT_MS } from '../utils/binanceHosts.js';
+import { BINANCE_REST_HOSTS, BINANCE_REST_TIMEOUT_MS, BINANCE_WS_HOSTS, BINANCE_WS_OPEN_TIMEOUT_MS } from '../utils/binanceHosts.js';
 import './AuthPage.css';
 
 const API_BASE = (import.meta.env.VITE_API_BASE || '').replace(/\/$/, '');
@@ -93,6 +93,23 @@ function OtpBoxes({ onComplete, disabled, verified, shakeId, submitRef }) {
   );
 }
 
+/**
+ * One point per hour over the last 15 days: 360 hourly closes, the last one being the
+ * hour in progress, which live ticks keep moving. The date labels on the x axis and
+ * the "1H · 15D" period badge both assume this.
+ */
+const WINDOW_POINTS = 360;
+const BUCKET_MS = 3600000;
+const bucketOf = ms => Math.floor(ms / BUCKET_MS) * BUCKET_MS;
+
+/** Rounds a raw axis step up to 1, 2, 2.5 or 5 times a power of ten, so the y labels are round prices. */
+function niceStep(raw) {
+  const p = 10 ** Math.floor(Math.log10(raw)), m = raw / p;
+  return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 ? 2.5 : m <= 5 ? 5 : 10) * p;
+}
+
+const fmtUsd = (v, d = 2) => v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+
 function LiveChart() {
   const rootRef = useRef(null);
 
@@ -101,6 +118,9 @@ function LiveChart() {
     if (!root) return;
     const $ = a => root.querySelector(`[data-auth="${a}"]`);
     const svgEl = root.querySelector('.as-chart-svg');
+    const setText = (el, s) => { if (el && el.textContent !== s) el.textContent = s; };
+    const ns = 'http://www.w3.org/2000/svg';
+    const mk = (tag, attrs) => { const el = document.createElementNS(ns, tag); for (const k in attrs) el.setAttribute(k, attrs[k]); return el; };
 
     let W = 0, H = 0, PT = 0, PB = 0, PL = 0, PR = 0;
     const cx0 = () => PL, cx1 = () => W - PR, cy0 = () => PT, cy1 = () => H - PB;
@@ -119,30 +139,38 @@ function LiveChart() {
         cr.setAttribute('width', Math.max(0, W - PL - PR + 4));
         cr.setAttribute('height', Math.max(0, H - PT - PB + 8));
       }
+      const ph = $('placeholder');
+      if (ph) { ph.setAttribute('x', ((cx0() + cx1()) / 2).toFixed(1)); ph.setAttribute('y', ((cy0() + cy1()) / 2).toFixed(1)); }
+      gridKey = ''; xKey = '';
+      if (!target) drawSkeleton();
     }
 
-    /** One point per minute. The axis labels and the "15M" period badge both assume this. */
-    const WINDOW_POINTS = 15;
-    const BUCKET_MS = 60000;
-    const bucketOf = ms => Math.floor(ms / BUCKET_MS) * BUCKET_MS;
+    /** The empty frame shown until there is data to scale an axis to: the same lines, no labels. */
+    function drawSkeleton() {
+      const ge = $('grid-lines');
+      if (!ge || !W) return;
+      ge.replaceChildren();
+      for (let i = 0; i <= 5; i++) {
+        const y = (cy0() + (i / 5) * (cy1() - cy0())).toFixed(1), edge = i === 0 || i === 5;
+        const ln = mk('line', { x1: cx0(), y1: y, x2: cx1(), y2: y, stroke: edge ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.035)', 'stroke-width': '1' });
+        if (!edge) ln.setAttribute('stroke-dasharray', '3,6');
+        ge.appendChild(ln);
+      }
+    }
 
     let prices = [], timestamps = [], livePrice = 0, displayPrice = 0;
     let allHigh = -Infinity, allLow = Infinity, openPrice = 0;
-    let animRaf = null, wsDelay = 1500, ws = null, prevPrice = 0, hostIdx = 0;
+    let animRaf = null, wsDelay = 1500, ws = null, prevPrice = 0, hostIdx = 0, reconTimer = null, dead = false;
+    /** 'loading' until the klines answer, then 'ok', or 'failed' once every host has refused. */
+    let historyState = 'loading';
 
     /**
      * Builds the window out of one known price, for when the klines request cannot be
      * reached at all.
      *
-     * The fallback this replaces invented a 15-point random walk from a hardcoded 67000.
-     * The live tick then overwrote only the final point, so the chart drew a flat line at
-     * a price BTC has not traded at in years with a single vertical spike on the end, and
-     * reported the gap between the two as a 21.83% move. A flat line at the real price is
-     * honest about knowing nothing before now, and cannot manufacture a move.
-     *
-     * It ASSIGNS both arrays. The old one pushed into prices while reassigning timestamps,
-     * so calling it twice - once on mount, once from the fetch's catch - left 30 prices
-     * against 15 timestamps. That mismatch is what printed the same time twice on the axis.
+     * A flat line at the real price is honest about knowing nothing before now, and
+     * cannot manufacture a move. It ASSIGNS both arrays, so the axis always has one
+     * timestamp per point.
      */
     function seedFrom(price) {
       const end = bucketOf(Date.now());
@@ -155,16 +183,17 @@ function LiveChart() {
     }
 
     /**
-     * Advances the window one minute at a time, so it keeps meaning "the last 15 minutes"
-     * however long the tab stays open. Ticks inside the current minute update its point;
-     * the first tick of a new minute appends one and drops the oldest.
+     * Advances the window one hour at a time, so it keeps meaning "the last 15 days"
+     * however long the tab stays open. Ticks inside the current hour update its point;
+     * the first tick of a new hour appends one and drops the oldest. Both arrays always
+     * change length together.
      *
-     * This is the only thing allowed to change either array's length, and it always changes
-     * both together: the axis reads one timestamp per point, and the two drifting apart is
-     * the failure this shape exists to make impossible.
+     * Ticks that arrive while the history is still loading only move the price label.
+     * Drawing them would put a made-up flat window on screen and then swap it for the real
+     * one a moment later.
      */
     function pushPrice(price) {
-      if (!prices.length) { seedFrom(price); return; }
+      if (!prices.length) { if (historyState === 'failed') seedFrom(price); return; }
       if (bucketOf(Date.now()) > timestamps[timestamps.length - 1]) {
         timestamps.push(bucketOf(Date.now())); prices.push(price);
         while (prices.length > WINDOW_POINTS) { prices.shift(); timestamps.shift(); }
@@ -173,114 +202,188 @@ function LiveChart() {
       }
     }
 
+    /**
+     * Tries each REST host in turn with a timeout. api.binance.com is sinkholed on some
+     * ISPs (the same networks binanceHosts.js works around for the stream), and there a
+     * plain fetch hangs instead of failing, which left the chart flat.
+     */
     async function fetchHistory() {
-      try {
-        const res = await fetch(`https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=${WINDOW_POINTS}`);
-        if (!res.ok) throw 0;
-        const data = await res.json();
-        if (!Array.isArray(data) || data.length < 2) throw 0;
-        prices = data.map(k => parseFloat(k[4]));
-        timestamps = data.map(k => bucketOf(+k[0]));
-        livePrice = displayPrice = prices[prices.length - 1];
-        if (!openPrice) openPrice = prices[0];
-        allHigh = Math.max(...prices); allLow = Math.min(...prices);
-        draw();
-      } catch (_) {
-        // Nothing is drawn from thin air. If a tick has already arrived the window starts
-        // flat at that price; otherwise the first tick builds it, in pushPrice.
-        if (livePrice) { seedFrom(livePrice); draw(); }
+      for (const host of BINANCE_REST_HOSTS) {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), BINANCE_REST_TIMEOUT_MS);
+        try {
+          const res = await fetch(`${host}/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=${WINDOW_POINTS}`, { signal: ctl.signal });
+          if (!res.ok) throw 0;
+          const data = await res.json();
+          if (!Array.isArray(data) || data.length < 2) throw 0;
+          if (dead) return;
+          prices = data.map(k => parseFloat(k[4]));
+          timestamps = data.map(k => bucketOf(+k[0]));
+          // A tick that landed while the request was out is newer than the last close.
+          if (livePrice) pushPrice(livePrice);
+          else livePrice = displayPrice = prices[prices.length - 1];
+          if (!openPrice) openPrice = prices[0];
+          allHigh = Math.max(allHigh, ...prices); allLow = Math.min(allLow, ...prices);
+          historyState = 'ok';
+          if (!prevPrice) { setText($('price-lbl'), fmtUsd(livePrice)); prevPrice = livePrice; }
+          schedule();
+          return;
+        } catch {
+          // next host
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (dead) return;
+      // Nothing is drawn from thin air. If a tick has already arrived the window starts
+      // flat at that price; otherwise the first tick builds it, in pushPrice.
+      historyState = 'failed';
+      if (livePrice) { seedFrom(livePrice); schedule(); }
+    }
+
+    /*
+     * The y axis. `target` is where the axis should be: the window's range plus a little
+     * padding, snapped out to round steps, so it only moves when the price crosses a step
+     * and not on every new high or low. `map` is the drawn price-to-height mapping, which
+     * eases toward target, so a change of scale slides instead of jumping. `dom` is the
+     * price range that mapping currently shows.
+     */
+    let target = null, dom = null, map = null, gridKey = '', xKey = '', ticks = [];
+    let frame = null, lastT = 0;
+
+    function wantedDomain() {
+      let lo = Math.min(...prices), hi = Math.max(...prices);
+      // A floor on the range, so a quiet stretch is not magnified into a dramatic one.
+      const minRange = hi * 0.0005;
+      if (hi - lo < minRange) { const mid = (hi + lo) / 2; lo = mid - minRange / 2; hi = mid + minRange / 2; }
+      const pad = (hi - lo) * 0.07;
+      lo -= pad; hi += pad;
+      const step = niceStep((hi - lo) / 5);
+      return { lo: Math.floor(lo / step) * step, hi: Math.ceil(hi / step) * step, step };
+    }
+
+    function updateTarget() {
+      const want = wantedDomain();
+      // Grow at once when the data needs room; shrink only when it would win back a real
+      // share of the height, so a price sitting on a step boundary cannot flap the axis.
+      if (!target || want.lo < target.lo || want.hi > target.hi || (want.hi - want.lo) < (target.hi - target.lo) * 0.75) target = want;
+    }
+
+    const yOf = p => cy1() - (p * map.s + map.o) * (cy1() - cy0());
+
+    /** Rebuilt only when the step set or the box changes. While the axis eases, only the y positions move. */
+    function buildGrid() {
+      const ge = $('grid-lines'), ye = $('y-labels');
+      ge.replaceChildren(); ye.replaceChildren(); ticks = [];
+      const { step } = target;
+      const from = Math.floor(Math.min(dom.lo, target.lo) / step), to = Math.ceil(Math.max(dom.hi, target.hi) / step);
+      const edgeLo = Math.round(target.lo / step), edgeHi = Math.round(target.hi / step);
+      const dp = step < 1 ? Math.min(4, Math.ceil(-Math.log10(step))) : 0;
+      for (let n = from; n <= to; n++) {
+        const price = n * step, edge = n === edgeLo || n === edgeHi;
+        const ln = mk('line', { x1: cx0(), x2: cx1(), stroke: edge ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.035)', 'stroke-width': '1' });
+        if (!edge) ln.setAttribute('stroke-dasharray', '3,6');
+        const tx = mk('text', { x: (cx1() + 10).toFixed(1), fill: 'rgba(255,255,255,0.2)', 'font-family': 'Geist Mono, monospace', 'font-size': '9', 'letter-spacing': '0.02em' });
+        tx.textContent = dp ? price.toFixed(dp) : Math.round(price).toLocaleString('en-US');
+        ge.appendChild(ln); ye.appendChild(tx);
+        ticks.push({ price, ln, tx, shown: true });
+      }
+      ge.appendChild(mk('line', { x1: cx0(), y1: cy1(), x2: cx1(), y2: cy1(), stroke: 'rgba(255,255,255,0.06)', 'stroke-width': '1' }));
+    }
+
+    function placeGrid() {
+      for (const t of ticks) {
+        const y = yOf(t.price), show = y >= cy0() - 0.5 && y <= cy1() + 0.5;
+        if (show !== t.shown) { t.shown = show; t.ln.style.display = t.tx.style.display = show ? '' : 'none'; }
+        if (!show) continue;
+        const ys = y.toFixed(1);
+        t.ln.setAttribute('y1', ys); t.ln.setAttribute('y2', ys);
+        t.tx.setAttribute('y', (y + 3.5).toFixed(1));
       }
     }
 
-    function buildPath(pts) {
-      if (pts.length < 2) return { d: '', last: [cx1(), (cy0() + cy1()) / 2] };
-      const lo = Math.min(...pts), hi = Math.max(...pts), range = hi - lo || 1, pad = range * 0.07;
-      const cw = cx1() - cx0(), ch = cy1() - cy0(), xs = cw / (pts.length - 1);
-      const c = pts.map((p, i) => [cx0() + i * xs, cy1() - ((p - lo + pad) / (range + pad * 2)) * ch]);
+    /** One timestamp per point, so an index means the same thing on both axes. Rebuilt once an hour at most. */
+    function buildXLabels() {
+      const xe = $('x-labels');
+      xe.replaceChildren();
+      if (timestamps.length !== prices.length || prices.length < 2) return;
+      const last = prices.length - 1, cw = cx1() - cx0();
+      [...new Set([0, Math.round(last * 0.25), Math.round(last * 0.5), Math.round(last * 0.75), last])].forEach(idx => {
+        const x = (cx0() + (idx / last) * cw).toFixed(1), isNow = idx === last;
+        const d = new Date(timestamps[idx]);
+        xe.appendChild(mk('line', { x1: x, y1: cy1().toFixed(1), x2: x, y2: (cy1() + 5).toFixed(1), stroke: 'rgba(255,255,255,0.1)', 'stroke-width': '1' }));
+        const tl = mk('text', { x, y: (cy1() + 18).toFixed(1), fill: isNow ? 'rgba(0,229,160,0.55)' : 'rgba(255,255,255,0.18)', 'font-family': 'Geist Mono, monospace', 'font-size': '9', 'text-anchor': 'middle', 'letter-spacing': '0.07em' });
+        tl.textContent = isNow ? 'NOW' : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }).toUpperCase();
+        xe.appendChild(tl);
+      });
+    }
+
+    function render() {
+      const cw = cx1() - cx0(), xs = cw / (prices.length - 1);
+      const c = prices.map((p, i) => [cx0() + i * xs, yOf(p)]);
       let d = `M ${c[0][0].toFixed(1)},${c[0][1].toFixed(1)}`;
-      for (let i = 1; i < c.length; i++) { const [x0,y0] = c[i-1], [x1,y1] = c[i], mx = (x0+x1)/2; d += ` C ${mx.toFixed(1)},${y0.toFixed(1)} ${mx.toFixed(1)},${y1.toFixed(1)} ${x1.toFixed(1)},${y1.toFixed(1)}`; }
-      return { d, last: c[c.length - 1] };
+      for (let i = 1; i < c.length; i++) { const [x0, y0] = c[i - 1], [x1, y1] = c[i], mx = ((x0 + x1) / 2).toFixed(1); d += ` C ${mx},${y0.toFixed(1)} ${mx},${y1.toFixed(1)} ${x1.toFixed(1)},${y1.toFixed(1)}`; }
+      const [lx, ly] = c[c.length - 1];
+      $('s-line').setAttribute('d', d);
+      $('s-fill').setAttribute('d', `${d} L ${lx.toFixed(1)},${cy1()} L ${cx0()},${cy1()} Z`);
+      const dot = $('dot');
+      dot.style.transform = `translate(${lx.toFixed(1)}px, ${ly.toFixed(1)}px)`;
+      if (!root.classList.contains('has-data')) root.classList.add('has-data');
     }
 
-    const ns = 'http://www.w3.org/2000/svg';
-    function drawGrid(pts) {
-      const ge = $('grid-lines'), ye = $('y-labels'), xe = $('x-labels');
-      if (!ge || pts.length < 2) return;
-      ge.innerHTML = ''; ye.innerHTML = ''; xe.innerHTML = '';
-      const lo = Math.min(...pts), hi = Math.max(...pts), range = hi - lo || 1, pad = range * 0.07;
-      const loP = lo - pad, hiP = hi + pad;
-      for (let i = 0; i <= 5; i++) {
-        const t = i / 5, y = cy0() + t * (cy1() - cy0()), price = hiP - t * (hiP - loP);
-        const ln = document.createElementNS(ns, 'line');
-        ln.setAttribute('x1', cx0()); ln.setAttribute('y1', y.toFixed(1)); ln.setAttribute('x2', cx1()); ln.setAttribute('y2', y.toFixed(1));
-        ln.setAttribute('stroke', i === 0 || i === 5 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.035)'); ln.setAttribute('stroke-width', '1');
-        if (i > 0 && i < 5) ln.setAttribute('stroke-dasharray', '3,6');
-        ge.appendChild(ln);
-        const tx = document.createElementNS(ns, 'text');
-        tx.setAttribute('x', (cx1() + 10).toFixed(1)); tx.setAttribute('y', (y + 3.5).toFixed(1));
-        tx.setAttribute('fill', 'rgba(255,255,255,0.2)'); tx.setAttribute('font-family', 'Geist Mono, monospace'); tx.setAttribute('font-size', '9'); tx.setAttribute('letter-spacing', '0.02em');
-        tx.textContent = price >= 1000 ? Math.round(price).toLocaleString('en-US') : price.toFixed(0);
-        ye.appendChild(tx);
-      }
-      const bl = document.createElementNS(ns, 'line'); bl.setAttribute('x1', cx0()); bl.setAttribute('y1', cy1()); bl.setAttribute('x2', cx1()); bl.setAttribute('y2', cy1()); bl.setAttribute('stroke', 'rgba(255,255,255,0.06)'); bl.setAttribute('stroke-width', '1'); ge.appendChild(bl);
-      // One timestamp per point, so an index means the same thing on both axes. The clamp
-      // that used to stand in for this check quietly mapped several x positions onto the
-      // last timestamp whenever the arrays disagreed, which is how the same time was drawn
-      // twice. Set() also collapses ticks that round together on a short window.
-      if (timestamps.length === pts.length && pts.length > 1) {
-        const total = pts.length, cw = cx1() - cx0(), last = total - 1;
-        [...new Set([0, Math.round(last * 0.25), Math.round(last * 0.5), Math.round(last * 0.75), last])].forEach(idx => {
-          const x = cx0() + (idx / last) * cw, isNow = idx === last;
-          const d = new Date(timestamps[idx]);
-          const label = isNow ? 'NOW' : d.getHours().toString().padStart(2, '0') + ':' + d.getMinutes().toString().padStart(2, '0');
-          const tk = document.createElementNS(ns, 'line'); tk.setAttribute('x1', x.toFixed(1)); tk.setAttribute('y1', cy1().toFixed(1)); tk.setAttribute('x2', x.toFixed(1)); tk.setAttribute('y2', (cy1() + 5).toFixed(1)); tk.setAttribute('stroke', 'rgba(255,255,255,0.1)'); tk.setAttribute('stroke-width', '1'); xe.appendChild(tk);
-          const tl = document.createElementNS(ns, 'text'); tl.setAttribute('x', x.toFixed(1)); tl.setAttribute('y', (cy1() + 18).toFixed(1)); tl.setAttribute('fill', isNow ? 'rgba(0,229,160,0.55)' : 'rgba(255,255,255,0.18)'); tl.setAttribute('font-family', 'Geist Mono, monospace'); tl.setAttribute('font-size', '9'); tl.setAttribute('text-anchor', 'middle'); tl.setAttribute('letter-spacing', '0.07em'); tl.textContent = label; xe.appendChild(tl);
-        });
-      }
-    }
+    /** The only place the chart is drawn: at most once per animation frame, however fast ticks arrive. */
+    function tick(now) {
+      frame = null;
+      if (!W || prices.length < 2) { lastT = 0; return; }
+      updateTarget();
+      const dt = lastT ? Math.min(now - lastT, 100) : 16;
+      lastT = now;
+      // What eases is the price-to-height mapping itself (scale and offset), so every
+      // point slides straight to where the new axis puts it, in step with the others.
+      const ts = 1 / (target.hi - target.lo), to = -target.lo * ts;
+      if (!map) map = { s: ts, o: to };
+      const k = 1 - Math.exp(-dt / 140);
+      map.s += (ts - map.s) * k; map.o += (to - map.o) * k;
+      const settled = Math.abs(map.s - ts) < ts * 0.0005 && Math.abs(map.o - to) < 0.0005;
+      if (settled) { map.s = ts; map.o = to; }
+      dom = { lo: -map.o / map.s, hi: (1 - map.o) / map.s };
 
-    function draw() {
-      // Needs a laid-out box AND at least two points. Removing the synthetic seed means
-      // draw() can now fire before any price exists - on the first layout pass, or from
-      // the ResizeObserver - and buildPath returns an empty d for a single point, which
-      // made the fill start with "L" and the SVG parser reject the whole path.
-      if (!W || prices.length < 2) return;
-      const arr = prices;
-      const { d, last } = buildPath(arr);
-      const fill = d + ` L ${last[0].toFixed(1)},${cy1()} L ${cx0()},${cy1()} Z`;
-      $('s-fill')?.setAttribute('d', fill); $('s-line')?.setAttribute('d', d);
-      $('s-dot')?.setAttribute('cx', last[0]); $('s-dot')?.setAttribute('cy', last[1]);
-      $('s-ring')?.setAttribute('cx', last[0]); $('s-ring')?.setAttribute('cy', last[1]);
-      drawGrid(arr);
+      const gk = `${target.lo}|${target.hi}|${W}|${H}`;
+      if (gk !== gridKey) { gridKey = gk; buildGrid(); }
+      placeGrid();
+      const xk = `${timestamps[0]}|${timestamps.length}|${W}|${H}`;
+      if (xk !== xKey) { xKey = xk; buildXLabels(); }
+      render();
+
+      if (settled) lastT = 0; else schedule();
     }
+    function schedule() { if (!frame && !dead) frame = requestAnimationFrame(tick); }
 
     function animPrice(target) {
       const el = $('price-lbl'); if (!el) return;
       if (animRaf) cancelAnimationFrame(animRaf);
-      const start = displayPrice, t0 = performance.now(), dur = 260;
+      const start = displayPrice || target, t0 = performance.now(), dur = 260;
       function step(now) {
         const t = Math.min((now - t0) / dur, 1), ease = 1 - Math.pow(1 - t, 3);
         displayPrice = start + (target - start) * ease;
-        el.textContent = displayPrice.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        if (t < 1) animRaf = requestAnimationFrame(step); else { displayPrice = target; el.textContent = target.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+        el.textContent = fmtUsd(t < 1 ? displayPrice : target);
+        if (t < 1) animRaf = requestAnimationFrame(step); else { animRaf = null; displayPrice = target; }
       }
       animRaf = requestAnimationFrame(step);
     }
 
-    function onPrice(price, h24, l24) {
-      const changed = Math.abs(price - prevPrice) > 0.01;
-      if (changed) animPrice(price);
+    function onPrice(price) {
+      if (Math.abs(price - prevPrice) > 0.01) animPrice(price);
+      const moved = price !== livePrice;
       livePrice = price;
       if (price > allHigh) allHigh = price;
       if (allLow === Infinity || price < allLow) allLow = price;
       pushPrice(price);
       const ref = openPrice || prices[0] || price, diff = price - ref, pct = ((diff / ref) * 100).toFixed(2);
       const ce = $('chg-lbl');
-      if (ce) { ce.textContent = `${diff >= 0 ? '▲' : '▼'} ${Math.abs(pct)}%`; ce.className = `as-r-chg ${diff >= 0 ? 'up' : 'dn'}`; }
-      const hEl = $('stat-high'), lEl = $('stat-low');
-      if (hEl) hEl.textContent = '$' + (h24 || allHigh).toLocaleString('en-US', { maximumFractionDigits: 0 });
-      if (lEl) lEl.textContent = '$' + (l24 || allLow).toLocaleString('en-US', { maximumFractionDigits: 0 });
-      prevPrice = price; draw();
+      if (ce) { setText(ce, `${diff >= 0 ? '▲' : '▼'} ${Math.abs(pct)}%`); const cls = `as-r-chg ${diff >= 0 ? 'up' : 'dn'}`; if (ce.className !== cls) ce.className = cls; }
+      prevPrice = price;
+      if (moved) schedule();
     }
 
     function setWs(state) {
@@ -291,6 +394,7 @@ function LiveChart() {
     }
 
     function connect() {
+      if (dead) return;
       setWs('connecting');
       try { ws = new WebSocket(`${BINANCE_WS_HOSTS[hostIdx]}/ws/btcusdt@aggTrade/btcusdt@miniTicker`); } catch (_) { schedRecon(); return; }
       const sock = ws;
@@ -302,13 +406,12 @@ function LiveChart() {
       ws.onmessage = ({ data }) => {
         try {
           const msg = JSON.parse(data);
-          if (msg.e === 'aggTrade') { onPrice(parseFloat(msg.p), allHigh, allLow); }
+          if (msg.e === 'aggTrade') { onPrice(parseFloat(msg.p)); }
           else if (msg.e === '24hrMiniTicker') {
             const h = parseFloat(msg.h), l = parseFloat(msg.l), v = parseFloat(msg.q) / 1e9;
-            const hEl = $('stat-high'), lEl = $('stat-low'), vEl = $('stat-vol');
-            if (hEl) hEl.textContent = '$' + h.toLocaleString('en-US', { maximumFractionDigits: 0 });
-            if (lEl) lEl.textContent = '$' + l.toLocaleString('en-US', { maximumFractionDigits: 0 });
-            if (vEl) vEl.textContent = '$' + v.toFixed(2) + 'B';
+            setText($('stat-high'), '$' + h.toLocaleString('en-US', { maximumFractionDigits: 0 }));
+            setText($('stat-low'), '$' + l.toLocaleString('en-US', { maximumFractionDigits: 0 }));
+            setText($('stat-vol'), '$' + v.toFixed(2) + 'B');
             // The 24h open, refreshed as it rolls, so the percentage next to the price
             // means the same thing as the 24H high and low printed beside it.
             const o = parseFloat(msg.o); if (o > 0) openPrice = o;
@@ -324,16 +427,22 @@ function LiveChart() {
         setWs('error'); schedRecon();
       };
     }
-    function schedRecon() { setTimeout(() => { wsDelay = Math.min(wsDelay * 1.5, 30000); connect(); }, wsDelay); }
+    function schedRecon() {
+      if (dead) return;
+      reconTimer = setTimeout(() => { wsDelay = Math.min(wsDelay * 1.5, 30000); connect(); }, wsDelay);
+    }
 
     setDims(); fetchHistory(); connect();
-    const ro = window.ResizeObserver ? new ResizeObserver(() => { setDims(); draw(); }) : null;
+    const ro = window.ResizeObserver ? new ResizeObserver(() => { setDims(); schedule(); }) : null;
     ro?.observe(root);
 
     return () => {
+      dead = true;
       ro?.disconnect();
-      if (ws) { ws.onclose = null; ws.onerror = null; ws.close(); }
+      clearTimeout(reconTimer);
+      if (ws) { ws.onclose = null; ws.onerror = null; ws.onmessage = null; ws.close(); }
       if (animRaf) cancelAnimationFrame(animRaf);
+      if (frame) cancelAnimationFrame(frame);
     };
   }, []);
 
@@ -353,18 +462,19 @@ function LiveChart() {
           <clipPath id="as-chart-clip"><rect data-auth="clip-rect" /></clipPath>
         </defs>
         <g data-auth="grid-lines" /><g data-auth="y-labels" /><g data-auth="x-labels" />
-        <g clipPath="url(#as-chart-clip)">
+        <text data-auth="placeholder" className="as-chart-placeholder" textAnchor="middle">Loading the last 15 days</text>
+        <g className="as-chart-plot" clipPath="url(#as-chart-clip)">
           <path data-auth="s-fill" fill="url(#as-sfill)" />
           <path data-auth="s-line" fill="none" stroke="url(#as-sline)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
         </g>
-        <circle data-auth="s-dot" r="3.5" fill="#7BA7FF">
-          <animate attributeName="r" values="2.5;4;2.5" dur="2.4s" repeatCount="indefinite" />
-        </circle>
-        <circle data-auth="s-ring" r="6" fill="none" stroke="#4F5BD5" strokeWidth="0.7" opacity="0.22">
-          <animate attributeName="r"       values="5;16;5"      dur="2.4s" repeatCount="indefinite" />
-          <animate attributeName="opacity" values="0.22;0;0.22" dur="2.4s" repeatCount="indefinite" />
-        </circle>
       </svg>
+      {/* The live dot sits outside the SVG on purpose. As SVG <animate> it made the
+          browser repaint the whole chart every frame; here its pulse is a transform
+          and opacity animation, which the compositor runs on its own. */}
+      <div className="as-chart-dot" data-auth="dot" aria-hidden="true">
+        <span className="as-chart-dot-ring" />
+        <span className="as-chart-dot-core" />
+      </div>
 
       <div className="as-chart-infobar">
         <div className="as-cib-left">
@@ -377,7 +487,7 @@ function LiveChart() {
             </span>
           </div>
           <div className="as-cib-price-row">
-            <div className="as-r-price" data-auth="price-lbl"></div>
+            <div className="as-r-price" data-auth="price-lbl">···</div>
             <div className="as-r-chg" data-auth="chg-lbl"></div>
           </div>
         </div>
@@ -390,7 +500,7 @@ function LiveChart() {
           ))}
           <div className="as-cib-stat">
             <span className="as-r-stat-label">Period</span>
-            <span className="as-r-stat-val" style={{color:'rgba(79,91,213,0.7)'}}>15M · Live</span>
+            <span className="as-r-stat-val" style={{color:'rgba(79,91,213,0.7)'}}>1H · 15D</span>
           </div>
         </div>
       </div>
@@ -707,7 +817,6 @@ export default function AuthPage() {
 
       <div className="as-right">
         <div className="as-edge-fade" />
-        <div className="as-r-watermark">BTC / USDT · Live</div>
         <LiveChart />
       </div>
 
