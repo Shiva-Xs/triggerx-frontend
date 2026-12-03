@@ -94,13 +94,65 @@ function OtpBoxes({ onComplete, disabled, verified, shakeId, submitRef }) {
 }
 
 /**
- * One point per hour over the last 15 days: 360 hourly closes, the last one being the
+ * One point per hour over the last 10 days: 240 hourly closes, the last one being the
  * hour in progress, which live ticks keep moving. The date labels on the x axis and
- * the "1H · 15D" period badge both assume this.
+ * the "1H · 10D" period badge both assume this.
  */
-const WINDOW_POINTS = 360;
+const WINDOW_POINTS = 240;
 const BUCKET_MS = 3600000;
 const bucketOf = ms => Math.floor(ms / BUCKET_MS) * BUCKET_MS;
+
+/*
+ * Hourly history: one klines request, shared and cached.
+ *
+ * The request starts as soon as this page's code loads, before the chart mounts, and a
+ * mount within a minute of a finished request reuses it. The last good answer is kept in
+ * localStorage, so a returning visitor sees the chart at once and the fresh answer eases
+ * in over it. Rows are [openTime, close].
+ */
+const HISTORY_CACHE_KEY = 'triggerx_btc_1h';
+const HISTORY_REUSE_MS = 60000;
+let historyRequest = null, historyRequestAt = 0;
+
+function readCachedHistory() {
+  try {
+    const rows = JSON.parse(localStorage.getItem(HISTORY_CACHE_KEY));
+    // Older than three hours would leave a gap at the right edge; better to wait for fresh.
+    if (Array.isArray(rows) && rows.length > 1 && Date.now() - rows[rows.length - 1][0] < 3 * BUCKET_MS) return rows;
+  } catch { /* unreadable cache: ignore it */ }
+  return null;
+}
+
+async function loadHistory() {
+  for (const host of BINANCE_REST_HOSTS) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), BINANCE_REST_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${host}/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=${WINDOW_POINTS}`, { signal: ctl.signal });
+      if (!res.ok) continue;
+      const data = await res.json();
+      if (!Array.isArray(data) || data.length < 2) continue;
+      const rows = data.map(k => [bucketOf(+k[0]), parseFloat(k[4])]);
+      try { localStorage.setItem(HISTORY_CACHE_KEY, JSON.stringify(rows)); } catch { /* storage full or blocked */ }
+      return rows;
+    } catch {
+      // next host
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw new Error('history unavailable');
+}
+
+function requestHistory() {
+  if (!historyRequest || Date.now() - historyRequestAt > HISTORY_REUSE_MS) {
+    historyRequestAt = Date.now();
+    historyRequest = loadHistory().catch(err => { historyRequest = null; throw err; });
+  }
+  return historyRequest;
+}
+
+if (typeof window !== 'undefined') requestHistory().catch(() => {});
 
 /** Rounds a raw axis step up to 1, 2, 2.5 or 5 times a power of ten, so the y labels are round prices. */
 function niceStep(raw) {
@@ -159,41 +211,23 @@ function LiveChart() {
     }
 
     let prices = [], timestamps = [], livePrice = 0, displayPrice = 0;
-    let allHigh = -Infinity, allLow = Infinity, openPrice = 0;
+    let openPrice = 0;
     let animRaf = null, wsDelay = 1500, ws = null, prevPrice = 0, hostIdx = 0, reconTimer = null, dead = false;
-    /** 'loading' until the klines answer, then 'ok', or 'failed' once every host has refused. */
-    let historyState = 'loading';
+    let retryTimer = null;
 
     /**
-     * Builds the window out of one known price, for when the klines request cannot be
-     * reached at all.
-     *
-     * A flat line at the real price is honest about knowing nothing before now, and
-     * cannot manufacture a move. It ASSIGNS both arrays, so the axis always has one
-     * timestamp per point.
-     */
-    function seedFrom(price) {
-      const end = bucketOf(Date.now());
-      timestamps = Array.from({ length: WINDOW_POINTS }, (_, i) => end - (WINDOW_POINTS - 1 - i) * BUCKET_MS);
-      prices = timestamps.map(() => price);
-      livePrice = displayPrice = price;
-      if (!openPrice) openPrice = price;
-      allHigh = allHigh === -Infinity ? price : Math.max(allHigh, price);
-      allLow = allLow === Infinity ? price : Math.min(allLow, price);
-    }
-
-    /**
-     * Advances the window one hour at a time, so it keeps meaning "the last 15 days"
+     * Advances the window one hour at a time, so it keeps meaning "the last 10 days"
      * however long the tab stays open. Ticks inside the current hour update its point;
      * the first tick of a new hour appends one and drops the oldest. Both arrays always
      * change length together.
      *
-     * Ticks that arrive while the history is still loading only move the price label.
-     * Drawing them would put a made-up flat window on screen and then swap it for the real
-     * one a moment later.
+     * Ticks that arrive before any history only move the price label. There is no
+     * stand-in line: the one this replaces filled the whole window with the live price
+     * when the klines request failed, so the chart showed a flat line ending in a cliff,
+     * on an axis a few dollars tall where every tick looked like a jump.
      */
     function pushPrice(price) {
-      if (!prices.length) { if (historyState === 'failed') seedFrom(price); return; }
+      if (!prices.length) return;
       if (bucketOf(Date.now()) > timestamps[timestamps.length - 1]) {
         timestamps.push(bucketOf(Date.now())); prices.push(price);
         while (prices.length > WINDOW_POINTS) { prices.shift(); timestamps.shift(); }
@@ -202,43 +236,24 @@ function LiveChart() {
       }
     }
 
-    /**
-     * Tries each REST host in turn with a timeout. api.binance.com is sinkholed on some
-     * ISPs (the same networks binanceHosts.js works around for the stream), and there a
-     * plain fetch hangs instead of failing, which left the chart flat.
-     */
-    async function fetchHistory() {
-      for (const host of BINANCE_REST_HOSTS) {
-        const ctl = new AbortController();
-        const timer = setTimeout(() => ctl.abort(), BINANCE_REST_TIMEOUT_MS);
-        try {
-          const res = await fetch(`${host}/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=${WINDOW_POINTS}`, { signal: ctl.signal });
-          if (!res.ok) throw 0;
-          const data = await res.json();
-          if (!Array.isArray(data) || data.length < 2) throw 0;
-          if (dead) return;
-          prices = data.map(k => parseFloat(k[4]));
-          timestamps = data.map(k => bucketOf(+k[0]));
-          // A tick that landed while the request was out is newer than the last close.
-          if (livePrice) pushPrice(livePrice);
-          else livePrice = displayPrice = prices[prices.length - 1];
-          if (!openPrice) openPrice = prices[0];
-          allHigh = Math.max(allHigh, ...prices); allLow = Math.min(allLow, ...prices);
-          historyState = 'ok';
-          if (!prevPrice) { setText($('price-lbl'), fmtUsd(livePrice)); prevPrice = livePrice; }
-          schedule();
-          return;
-        } catch {
-          // next host
-        } finally {
-          clearTimeout(timer);
-        }
-      }
+    function applyHistory(rows) {
       if (dead) return;
-      // Nothing is drawn from thin air. If a tick has already arrived the window starts
-      // flat at that price; otherwise the first tick builds it, in pushPrice.
-      historyState = 'failed';
-      if (livePrice) { seedFrom(livePrice); schedule(); }
+      prices = rows.map(r => r[1]);
+      timestamps = rows.map(r => r[0]);
+      // A tick that landed before or while the request was out is newer than the last close.
+      if (livePrice) pushPrice(livePrice);
+      else livePrice = displayPrice = prices[prices.length - 1];
+      if (!openPrice) openPrice = prices[0];
+      if (!prevPrice) { setText($('price-lbl'), fmtUsd(livePrice)); prevPrice = livePrice; }
+      schedule();
+    }
+
+    function fetchHistory() {
+      requestHistory().then(applyHistory, () => {
+        if (dead) return;
+        if (!prices.length) setText($('placeholder'), 'Price history unavailable, retrying');
+        retryTimer = setTimeout(fetchHistory, 20000);
+      });
     }
 
     /*
@@ -321,8 +336,10 @@ function LiveChart() {
     function render() {
       const cw = cx1() - cx0(), xs = cw / (prices.length - 1);
       const c = prices.map((p, i) => [cx0() + i * xs, yOf(p)]);
+      // Straight segments between hourly closes, as price charts draw them. The curve this
+      // replaces left each point flat and turned in the middle, so every move drew as a step.
       let d = `M ${c[0][0].toFixed(1)},${c[0][1].toFixed(1)}`;
-      for (let i = 1; i < c.length; i++) { const [x0, y0] = c[i - 1], [x1, y1] = c[i], mx = ((x0 + x1) / 2).toFixed(1); d += ` C ${mx},${y0.toFixed(1)} ${mx},${y1.toFixed(1)} ${x1.toFixed(1)},${y1.toFixed(1)}`; }
+      for (let i = 1; i < c.length; i++) d += ` L ${c[i][0].toFixed(1)},${c[i][1].toFixed(1)}`;
       const [lx, ly] = c[c.length - 1];
       $('s-line').setAttribute('d', d);
       $('s-fill').setAttribute('d', `${d} L ${lx.toFixed(1)},${cy1()} L ${cx0()},${cy1()} Z`);
@@ -376,8 +393,6 @@ function LiveChart() {
       if (Math.abs(price - prevPrice) > 0.01) animPrice(price);
       const moved = price !== livePrice;
       livePrice = price;
-      if (price > allHigh) allHigh = price;
-      if (allLow === Infinity || price < allLow) allLow = price;
       pushPrice(price);
       const ref = openPrice || prices[0] || price, diff = price - ref, pct = ((diff / ref) * 100).toFixed(2);
       const ce = $('chg-lbl');
@@ -415,7 +430,6 @@ function LiveChart() {
             // The 24h open, refreshed as it rolls, so the percentage next to the price
             // means the same thing as the 24H high and low printed beside it.
             const o = parseFloat(msg.o); if (o > 0) openPrice = o;
-            allHigh = h; allLow = l;
           }
         } catch (_) {}
       };
@@ -432,14 +446,17 @@ function LiveChart() {
       reconTimer = setTimeout(() => { wsDelay = Math.min(wsDelay * 1.5, 30000); connect(); }, wsDelay);
     }
 
-    setDims(); fetchHistory(); connect();
+    setDims();
+    const cached = readCachedHistory();
+    if (cached) applyHistory(cached);
+    fetchHistory(); connect();
     const ro = window.ResizeObserver ? new ResizeObserver(() => { setDims(); schedule(); }) : null;
     ro?.observe(root);
 
     return () => {
       dead = true;
       ro?.disconnect();
-      clearTimeout(reconTimer);
+      clearTimeout(reconTimer); clearTimeout(retryTimer);
       if (ws) { ws.onclose = null; ws.onerror = null; ws.onmessage = null; ws.close(); }
       if (animRaf) cancelAnimationFrame(animRaf);
       if (frame) cancelAnimationFrame(frame);
@@ -462,7 +479,7 @@ function LiveChart() {
           <clipPath id="as-chart-clip"><rect data-auth="clip-rect" /></clipPath>
         </defs>
         <g data-auth="grid-lines" /><g data-auth="y-labels" /><g data-auth="x-labels" />
-        <text data-auth="placeholder" className="as-chart-placeholder" textAnchor="middle">Loading the last 15 days</text>
+        <text data-auth="placeholder" className="as-chart-placeholder" textAnchor="middle">Loading the last 10 days</text>
         <g className="as-chart-plot" clipPath="url(#as-chart-clip)">
           <path data-auth="s-fill" fill="url(#as-sfill)" />
           <path data-auth="s-line" fill="none" stroke="url(#as-sline)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
@@ -500,7 +517,7 @@ function LiveChart() {
           ))}
           <div className="as-cib-stat">
             <span className="as-r-stat-label">Period</span>
-            <span className="as-r-stat-val" style={{color:'rgba(79,91,213,0.7)'}}>1H · 15D</span>
+            <span className="as-r-stat-val" style={{color:'rgba(79,91,213,0.7)'}}>1H · 10D</span>
           </div>
         </div>
       </div>
