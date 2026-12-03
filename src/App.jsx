@@ -526,7 +526,6 @@ function LandingPage() {
         <div className="container">
           <div className="section-label">02 / WHAT IT DOES</div>
           <h2 className="section-headline">Five things, done perfectly</h2>
-          <p className="section-intro">Five capabilities. Zero bloat. All of them exactly right.</p>
 
           <div className="feat-bento">
 
@@ -604,7 +603,7 @@ function LandingPage() {
         <div className="container">
           <div className="section-label">03 / WHERE IT FINDS YOU</div>
           <h2 className="section-headline section-headline--nowrap">Alerts reach you, no new app required</h2>
-          <p className="section-intro">No new app to check. TriggerX fits into the tools you already use and gets out of your way the moment the alert fires.</p>
+          <p className="section-intro">TriggerX fits into the tools you already use and gets out of your way the moment the alert fires.</p>
 
           <div className="feat-panel-wrap ch-panel-wrap">
 

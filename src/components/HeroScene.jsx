@@ -1,6 +1,6 @@
 import { useRef, useEffect, useState, useMemo, Suspense, Component } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { useGLTF, Environment, useProgress } from '@react-three/drei';
+import { useGLTF, Environment, useProgress, PerformanceMonitor } from '@react-three/drei';
 import * as THREE from 'three';
 import { reportScene } from '../utils/sceneProgress';
 
@@ -33,6 +33,25 @@ function createCrypticTextTexture() {
 
   const brightness = new Float32Array(cols * rows).fill(0);
 
+  // Every glyph pre-drawn once, in both colours, and copied into place from here.
+  // fillText for each lit cell (thousands per update, 15 updates a second) was the
+  // biggest piece of the hero's JavaScript per frame. The glyphs sit in the atlas at
+  // the same sub-pixel offset they had on the texture, and alpha is applied with
+  // globalAlpha instead of an rgba() fill, so the result is pixel for pixel the same.
+  const CELL_W = 16, CELL_H = 12, ORIGIN_X = 7.5, BASELINE = 9;
+  const atlas = document.createElement('canvas');
+  atlas.width = CELL_W * chars.length;
+  atlas.height = CELL_H * 2;
+  const actx = atlas.getContext('2d');
+  actx.font = `${FONT_SIZE}px monospace`;
+  actx.textAlign = 'center';
+  chars.forEach((ch, i) => {
+    actx.fillStyle = 'rgba(255,240,180,1)';
+    actx.fillText(ch, i * CELL_W + ORIGIN_X, BASELINE);
+    actx.fillStyle = 'rgb(210,140,0)';
+    actx.fillText(ch, i * CELL_W + ORIGIN_X, CELL_H + BASELINE);
+  });
+
   const updateTexture = () => {
 
     for (let i = 0; i < brightness.length; i++) {
@@ -50,24 +69,19 @@ function createCrypticTextTexture() {
       }
     }
 
+    ctx.globalAlpha = 1;
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, W, H);
-    ctx.font = `${FONT_SIZE}px monospace`;
-    ctx.textAlign = 'center';
 
     for (let c = 0; c < cols; c++) {
       for (let r = 0; r < rows; r++) {
         const b = brightness[r * cols + c];
         if (b === 0) continue;
-        const x = c * FONT_SIZE + FONT_SIZE / 2;
-        const y = r * FONT_SIZE + FONT_SIZE;
-        const char = chars[Math.floor(Math.random() * chars.length)];
-        if (b > 0.90) {
-          ctx.fillStyle = 'rgba(255,240,180,1)';
-        } else {
-          ctx.fillStyle = `rgba(210,140,0,${b})`;
-        }
-        ctx.fillText(char, x, y);
+        const g = Math.floor(Math.random() * chars.length);
+        const bright = b > 0.90;
+        ctx.globalAlpha = bright ? 1 : b;
+        ctx.drawImage(atlas, g * CELL_W, bright ? 0 : CELL_H, CELL_W, CELL_H,
+          c * FONT_SIZE + FONT_SIZE / 2 - ORIGIN_X, r * FONT_SIZE + FONT_SIZE - BASELINE, CELL_W, CELL_H);
       }
     }
 
@@ -673,6 +687,31 @@ function SceneSetup({ mouseRef, authPhase, authInputPos, authMode, isMobile }) {
   );
 }
 
+// Lowers the pixel ratio when the scene cannot keep up, and raises it again when it
+// can. It only starts judging after four seconds of rendering: loading the model and
+// compiling shaders stall the first frames on every machine, and counting those would
+// drop the resolution on hardware that runs the scene at full rate. After three
+// changes in each direction it settles on the lower value and stops.
+function AdaptiveDpr({ onLow, onHigh }) {
+  const [armed, setArmed] = useState(false);
+  const rendered = useRef(0);
+  useFrame((_, delta) => {
+    if (armed) return;
+    rendered.current += Math.min(delta, 0.1);
+    if (rendered.current > 4) setArmed(true);
+  });
+  if (!armed) return null;
+  return (
+    <PerformanceMonitor
+      bounds={(refreshrate) => [40, refreshrate * 0.9]}
+      onDecline={onLow}
+      onIncline={onHigh}
+      flipflops={3}
+      onFallback={onLow}
+    />
+  );
+}
+
 // Mirrors drei's real asset-load progress into the drei-free store the landing
 // page reads, so the loader bar stays truthful without App.jsx importing drei.
 function ProgressBridge() {
@@ -689,6 +728,12 @@ export default function HeroScene({ authPhase, authInputPos, authMode = false, o
   const [isMobile,   setIsMobile]   = useState(() => typeof window !== 'undefined' && window.innerWidth < 768);
   const [onScreen,   setOnScreen]   = useState(true);
   const [scrolling,  setScrolling]  = useState(false);
+  // Pixel ratio: up to 1.5 as before, dropped to 1 while the frame rate stays low.
+  // Fill rate is most of this scene's GPU cost (1.5 draws 2.25x the pixels of 1),
+  // so a machine that cannot hold the refresh rate loses a little sharpness instead
+  // of frames. One that can never leaves the top value, so it looks as it always did.
+  const maxDpr = typeof window === 'undefined' ? 1 : Math.min(Math.max(window.devicePixelRatio || 1, 1), 1.5);
+  const [dpr,        setDpr]        = useState(maxDpr);
   // Rendering this scene is by far the most expensive thing the page does per
   // frame. While the user is actually scrolling it is also the least useful —
   // the hero is on its way off screen — so the loop stops for the duration of
@@ -758,7 +803,7 @@ export default function HeroScene({ authPhase, authInputPos, authMode = false, o
       <Canvas
         frameloop={frameloop}
         camera={{ position: camPos, fov: 45, near: 0.1, far: 100 }}
-        dpr={[1, 1.5]}
+        dpr={dpr}
         gl={{
           antialias: true,
           alpha: true,
@@ -768,6 +813,7 @@ export default function HeroScene({ authPhase, authInputPos, authMode = false, o
         }}
         style={{ position: 'absolute', inset: 0 }}
       >
+        <AdaptiveDpr onLow={() => setDpr(1)} onHigh={() => setDpr(maxDpr)} />
         <Suspense fallback={null}>
           <SceneSetup
             mouseRef={mouseRef}
